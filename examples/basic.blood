@@ -1,0 +1,31 @@
+/// Runnable example: open a cache under /tmp, put one value, read it back,
+/// and report the stats line. Build and run with:
+/// `blood run examples/basic.blood` (or `blood build examples/basic.blood -o build/basic`).
+namespace cache.example
+
+fn run() -> bool needs { std.sys.Fs, std.sys.Clock } fails { cache.CacheError } {
+    let opts = cache.CacheOpts { root: "/tmp/blood-cache-example".clone(), budget_bytes: 64u64, ttl_ms: 60_000u64 }
+    let c = cache.open(opts)?
+    cache.put(mut c, "greeting", b"hello, cache")?
+    let got = cache.get(mut c, "greeting")
+    let ok = if got is .Some(bytes) {
+        let s = cache.stats(c)
+        bytes.len() == 12u64 && s.entries >= 1u64 && s.bytes <= 64u64
+    } else {
+        false
+    }
+    let _ = cache.remove(mut c, "greeting")
+    let _ = cache.evict(mut c)
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run()?; true } catch {
+            cache.CacheError.Io { .. } => false
+            cache.CacheError.InvalidRoot => false
+            cache.CacheError.TooLarge { .. } => false
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

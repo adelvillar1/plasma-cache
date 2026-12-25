@@ -1,0 +1,383 @@
+/// Keyed disk cache with LRU eviction, a byte budget, TTL expiry, and atomic
+/// entry writes. Values are opaque bytes; keys hash to filenames so no key text
+/// ever reaches the filesystem.
+///
+/// Pure logic (key hashing, the entry codec, TTL checks, recency stamps, and
+/// eviction planning) lives in free functions with no `needs`. Host access is
+/// confined to `open`, `get`, `put`, `remove`, `evict`, and `rebuild_index`.
+namespace cache
+
+/// Entry file magic (8 ASCII bytes at offset 0 of every stored entry).
+pub const ENTRY_MAGIC: str = "BLCACHE1"
+/// Fixed entry header size in bytes: magic + three little-endian u64 fields.
+pub const ENTRY_HEADER_LEN: u64 = 32u64
+
+/// Typed failures from cache edge operations.
+@derive(Eq)
+pub enum CacheError {
+    /// `CacheOpts.root` was empty.
+    InvalidRoot
+    /// A filesystem operation failed; `op` names it (`open`, `write`, `list`).
+    Io { op: str }
+    /// A single value exceeds `budget_bytes`; nothing was written.
+    TooLarge { size: u64, budget: u64 }
+}
+
+/// Configuration for `open`.
+pub struct CacheOpts {
+    root: str
+    budget_bytes: u64
+    ttl_ms: u64
+}
+
+/// Metadata kept for one cached entry.
+@derive(Copy, Eq)
+pub struct EntryMeta {
+    size: u64
+    stored_at_ms: u64
+    last_used_ms: u64
+}
+
+/// A decoded entry: metadata plus owned value bytes.
+pub struct Entry {
+    meta: EntryMeta
+    data: Vec<u8>
+}
+
+/// One candidate input to `lru_eviction_plan`.
+pub struct LruItem {
+    name: str
+    size: u64
+    last_used_ms: u64
+}
+
+/// Aggregate counters for an open cache (pure snapshot).
+@derive(Copy, Eq)
+pub struct CacheStats {
+    entries: u64
+    bytes: u64
+    budget_bytes: u64
+    ttl_ms: u64
+}
+
+/// Open cache handle with its in-memory index (keyed by entry filename).
+pub struct Cache {
+    priv root: str
+    priv budget_bytes: u64
+    priv ttl_ms: u64
+    priv entries: Map<str, EntryMeta>
+    priv max_stamp_ms: u64
+}
+
+// ---------------------------------------------------------------- pure logic
+
+/// Deterministic filename for a key: 64 lowercase hex characters of the
+/// BLAKE3 digest of the key's UTF-8 bytes, plus `.bin`. No key byte appears in
+/// the name, so any key string is filesystem-safe.
+pub fn entry_filename(key: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(key))
+    let stem = std.enc.hex_32(digest)
+    "${stem}.bin"
+}
+
+/// True when `name` is exactly an entry filename this cache writes: 64
+/// lowercase hex characters followed by `.bin`.
+pub fn is_entry_filename(name: str) -> bool {
+    if name.len() != 68u64 { return false }
+    if !name.ends_with(".bin") { return false }
+    for i in 0..64u64 {
+        if !std.enc.is_lower_hex_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Encode one entry: 8-byte magic, u64 LE stored_at_ms, u64 LE last_used_ms,
+/// u64 LE value length, then the value bytes.
+pub fn encode_entry(stored_at_ms: u64, last_used_ms: u64, value: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(ENTRY_HEADER_LEN + value.len())
+    let magic = std.bytes.of_str(ENTRY_MAGIC)
+    b.push_bytes(magic)
+    b.push_u64_le(stored_at_ms)
+    b.push_u64_le(last_used_ms)
+    b.push_u64_le(value.len())
+    b.push_bytes(value)
+    b.into_vec()
+}
+
+/// Parse and validate one entry blob. Returns `.None` for bad magic, a short
+/// header, a declared length that does not match the payload, or truncated
+/// bytes; never traps on corrupt input.
+pub fn decode_entry(data: [u8]) -> Option<Entry> {
+    if data.len() < ENTRY_HEADER_LEN { return .None }
+    let magic = ENTRY_MAGIC
+    for i in 0..8u64 {
+        if data[i] != magic.byte(i) { return .None }
+    }
+    let stored_at = load_u64_le(data, 8u64)
+    let last_used = load_u64_le(data, 16u64)
+    let value_len = load_u64_le(data, 24u64)
+    let payload_len = data.len() - ENTRY_HEADER_LEN
+    if value_len != payload_len { return .None }
+    let payload = data[ENTRY_HEADER_LEN..].to_vec()
+    .Some(Entry {
+        meta: EntryMeta { size: value_len, stored_at_ms: stored_at, last_used_ms: last_used },
+        data: payload,
+    })
+}
+
+/// TTL predicate: `ttl_ms == 0` disables expiry. Otherwise an entry is expired
+/// when `now_ms` is at or past `stored_at_ms + ttl_ms`. A clock that moved
+/// backwards never expires a future-dated entry.
+pub fn ttl_expired(now_ms: u64, stored_at_ms: u64, ttl_ms: u64) -> bool {
+    if ttl_ms == 0u64 { return false }
+    if now_ms < stored_at_ms { return false }
+    now_ms - stored_at_ms >= ttl_ms
+}
+
+/// Monotonic recency stamp: the wall clock in ms, bumped one past the highest
+/// stamp already seen when the clock has not advanced, so LRU order is strict
+/// even within one millisecond or under a fixed test clock.
+pub fn next_stamp(max_stamp_ms: u64, now_ms: u64) -> u64 {
+    if now_ms > max_stamp_ms { return now_ms }
+    if max_stamp_ms == std.u64.MAX { return max_stamp_ms }
+    max_stamp_ms + 1u64
+}
+
+/// Pure eviction plan: total value bytes of `items` must fit `budget_bytes`.
+/// Returns entry names in eviction order (least recently used first; ties by
+/// name), never including `protected`, and stops as soon as the remainder fits.
+pub fn lru_eviction_plan(items: Vec<LruItem>, protected: str, budget_bytes: u64) -> Vec<str> {
+    let total = 0u64
+    for it in items { total += it.size }
+    let out = Vec.new<str>()
+    if total <= budget_bytes { return out }
+    let cand = Vec.new<LruItem>()
+    for it in items {
+        if it.name == protected { continue }
+        cand.push(LruItem { name: it.name.clone(), size: it.size, last_used_ms: it.last_used_ms })
+    }
+    let n = cand.len()
+    let i = 1u64
+    while i < n {
+        let cur = cand[i].clone()
+        let j = i
+        while j > 0u64 && (cand[j - 1u64].last_used_ms > cur.last_used_ms || (cand[j - 1u64].last_used_ms == cur.last_used_ms && cand[j - 1u64].name > cur.name)) {
+            cand[j] = cand[j - 1u64].clone()
+            j -= 1u64
+        }
+        cand[j] = cur.clone()
+        i += 1u64
+    }
+    let remaining = total
+    for it in cand {
+        if remaining <= budget_bytes { break }
+        out.push(it.name.clone())
+        if remaining >= it.size { remaining -= it.size } else { remaining = 0u64 }
+    }
+    out
+}
+
+priv fn load_u64_le(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for i in 0..8u64 {
+        v |= data[at + i].to_u64() << (i * 8u64)
+    }
+    v
+}
+
+// ---------------------------------------------------------------- host edge
+
+/// Open (creating if needed) a cache rooted at `opts.root`, rebuild its index
+/// from the entry files already on disk (corrupt or expired entries are removed),
+/// and evict LRU entries until the store fits `budget_bytes`.
+pub fn open(opts: CacheOpts) -> Cache needs { std.sys.Fs, std.sys.Clock } fails { CacheError } {
+    if opts.root.len() == 0u64 { fail .InvalidRoot }
+    try { std.sys.Fs.make_dir_all(opts.root.clone())? } catch {
+        std.sys.IoError { .. } => fail .Io { op: "open".clone() }
+    }
+    let c = Cache {
+        root: opts.root.clone(),
+        budget_bytes: opts.budget_bytes,
+        ttl_ms: opts.ttl_ms,
+        entries: Map.new<str, EntryMeta>(),
+        max_stamp_ms: 0u64,
+    }
+    let _ = rebuild_index(mut c)?
+    c
+}
+
+/// Read a value. Missing, expired, removed-on-disk, or corrupt entries all
+/// return `.None` (corrupt/expired files are deleted and dropped from the
+/// index). A hit refreshes recency in the index and atomically in the header.
+pub fn get(mut c: Cache, key: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let name = entry_filename(key)
+    let meta = match c.entries.lookup(name.clone()) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let now = now_ms()
+    let path = std.path.join(c.root.clone(), name.clone())
+    if ttl_expired(now, meta.stored_at_ms, c.ttl_ms) {
+        let _ = remove_quiet(path)
+        let _ = c.entries.remove(name.clone())
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+        std.sys.IoError { .. } => {
+            let _ = remove_quiet(path.clone())
+            let _ = c.entries.remove(name.clone())
+            return .None
+        }
+    }
+    let entry = match decode_entry(bytes) {
+        .Some(e) => e,
+        .None => {
+            let _ = remove_quiet(path.clone())
+            let _ = c.entries.remove(name.clone())
+            return .None
+        }
+    }
+    if ttl_expired(now, entry.meta.stored_at_ms, c.ttl_ms) {
+        let _ = remove_quiet(path.clone())
+        let _ = c.entries.remove(name.clone())
+        return .None
+    }
+    let stamp = next_stamp(c.max_stamp_ms, now)
+    c.max_stamp_ms = stamp
+    let updated = EntryMeta { size: entry.meta.size, stored_at_ms: entry.meta.stored_at_ms, last_used_ms: stamp }
+    c.entries.insert(name.clone(), updated)
+    let blob = encode_entry(updated.stored_at_ms, updated.last_used_ms, entry.data)
+    let _ = try { std.sys.Fs.write_atomic(path.clone(), blob)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    .Some(entry.data)
+}
+
+/// Atomically write a value, update the index, and evict LRU entries until
+/// the total value bytes fit the budget. Fails `.TooLarge` (writing nothing)
+/// when the value alone exceeds `budget_bytes`, or `.Io` when the atomic write
+/// fails (the index and previous value are left unchanged).
+pub fn put(mut c: Cache, key: str, value: [u8]) -> () needs { std.sys.Fs, std.sys.Clock } fails { CacheError } {
+    let size = value.len()
+    if size > c.budget_bytes {
+        fail .TooLarge { size, budget: c.budget_bytes }
+    }
+    let name = entry_filename(key)
+    let now = now_ms()
+    let stamp = next_stamp(c.max_stamp_ms, now)
+    let blob = encode_entry(now, stamp, value)
+    let path = std.path.join(c.root.clone(), name.clone())
+    try { std.sys.Fs.write_atomic(path.clone(), blob)? } catch {
+        std.sys.IoError { .. } => fail .Io { op: "write".clone() }
+    }
+    c.max_stamp_ms = stamp
+    c.entries.insert(name.clone(), EntryMeta { size, stored_at_ms: now, last_used_ms: stamp })
+    let _ = evict_keep(mut c, name)
+}
+
+/// Remove one key from the index and disk. Returns true when an entry existed
+/// and is gone from both; false when it was absent or the file could not be
+/// removed (the entry then stays in the index).
+pub fn remove(mut c: Cache, key: str) -> bool needs { std.sys.Fs } {
+    let name = entry_filename(key)
+    if c.entries.lookup(name.clone()) is .None { return false }
+    let path = std.path.join(c.root.clone(), name.clone())
+    if !remove_quiet(path) { return false }
+    let _ = c.entries.remove(name.clone())
+    true
+}
+
+/// Evict least-recently-used entries until total value bytes fit the budget;
+/// returns the bytes freed (value bytes only). A failed deletion leaves that
+/// entry in the index and uncounted.
+pub fn evict(mut c: Cache) -> u64 needs { std.sys.Fs } {
+    evict_keep(mut c, "".clone())
+}
+
+/// Drop the in-memory index and rebuild it from the root directory: valid
+/// entry files are indexed by their header metadata, corrupt/expired/oversized
+/// entries are deleted, and the result is evicted to budget. Returns the
+/// number of live entries afterwards. Only a listing failure is an error.
+pub fn rebuild_index(mut c: Cache) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { CacheError } {
+    c.entries.clear()
+    c.max_stamp_ms = 0u64
+    let entries = try { std.sys.Fs.list(c.root.clone())? } catch {
+        std.sys.IoError { .. } => fail .Io { op: "list".clone() }
+    }
+    let now = now_ms()
+    for de in entries {
+        let name = de.name.clone()
+        if !is_entry_filename(name) { continue }
+        let path = std.path.join(c.root.clone(), name.clone())
+        let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+            std.sys.IoError { .. } => {
+                let _ = remove_quiet(path)
+                continue
+            }
+        }
+        let .Some(entry) = decode_entry(bytes) else {
+            let _ = remove_quiet(path)
+            continue
+        }
+        if ttl_expired(now, entry.meta.stored_at_ms, c.ttl_ms) || entry.meta.size > c.budget_bytes {
+            let _ = remove_quiet(path)
+            continue
+        }
+        c.entries.insert(name, entry.meta)
+        if entry.meta.last_used_ms > c.max_stamp_ms { c.max_stamp_ms = entry.meta.last_used_ms }
+        if entry.meta.stored_at_ms > c.max_stamp_ms { c.max_stamp_ms = entry.meta.stored_at_ms }
+    }
+    let _ = evict_keep(mut c, "".clone())
+    c.entries.len()
+}
+
+/// Pure snapshot of entry count, total value bytes, budget, and TTL.
+pub fn stats(c: Cache) -> CacheStats {
+    let bytes = 0u64
+    let names = c.entries.keys_view()
+    for j in 0..names.len() {
+        if c.entries.get_view(names[j].clone()) is .Some(meta) { bytes += meta.size }
+    }
+    CacheStats { entries: c.entries.len(), bytes, budget_bytes: c.budget_bytes, ttl_ms: c.ttl_ms }
+}
+
+// ---------------------------------------------------------------- host helpers
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn evict_keep(mut c: Cache, keep: str) -> u64 needs { std.sys.Fs } {
+    let items = index_items(c.entries)
+    let victims = lru_eviction_plan(items, keep, c.budget_bytes)
+    let freed = 0u64
+    for name in victims {
+        let size = match c.entries.lookup(name.clone()) {
+            .Some(m) => m.size,
+            .None => 0u64,
+        }
+        let path = std.path.join(c.root.clone(), name.clone())
+        if remove_quiet(path) {
+            let _ = c.entries.remove(name.clone())
+            freed += size
+        }
+    }
+    freed
+}
+
+priv fn index_items(entries: Map<str, EntryMeta>) -> Vec<LruItem> {
+    let items = Vec.new<LruItem>()
+    let names = entries.keys_view()
+    for j in 0..names.len() {
+        if entries.get_view(names[j].clone()) is .Some(meta) {
+            items.push(LruItem { name: names[j].clone(), size: meta.size, last_used_ms: meta.last_used_ms })
+        }
+    }
+    items
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let present = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !present { return true }
+    try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+}

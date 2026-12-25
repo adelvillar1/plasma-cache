@@ -1,0 +1,360 @@
+/// Tests for the `cache` package: pure key/codec/TTL/LRU tests (no services)
+/// and host-backed tests inside a `TempDir` with a controllable test clock.
+namespace cache.tests
+
+priv fn copy_with_byte(data: [u8], at: u64, byte: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() {
+        if i == at { out.push(byte) } else { out.push(data[i]) }
+    }
+    out
+}
+
+priv fn take_prefix(data: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(data[i]) }
+    out
+}
+
+priv fn filled(count: u64, byte: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(count)
+    for i in 0..count { out.push(byte) }
+    out
+}
+
+priv fn item(name: str, size: u64, last: u64) -> cache.LruItem {
+    cache.LruItem { name: name.clone(), size, last_used_ms: last }
+}
+
+// ---------------------------------------------------------------- pure tests
+
+test "entry filename: deterministic, safe, and distinct per key" {
+    let a = cache.entry_filename("alpha")
+    let a2 = cache.entry_filename("alpha")
+    let b = cache.entry_filename("beta")
+    assert a == a2
+    assert a != b
+    assert a.len() == 68u64
+    assert cache.is_entry_filename(a.clone())
+    assert !a.contains("/")
+    let tricky = cache.entry_filename("../../etc/passwd")
+    assert cache.is_entry_filename(tricky.clone())
+    assert !tricky.contains("..") && !tricky.contains("etc")
+    assert cache.entry_filename("") != a
+    assert !cache.is_entry_filename("short.bin")
+    assert !cache.is_entry_filename("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeZ.bin")
+    assert cache.is_entry_filename("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin")
+}
+
+test "entry codec: round-trips metadata and payload (including empty)" {
+    let blob = cache.encode_entry(1234u64, 5678u64, b"hello cache")
+    assert blob.len() == 43u64
+    let decoded = cache.decode_entry(blob)
+    assert decoded is .Some(_)
+    let .Some(entry) = decoded else { return }
+    assert entry.meta.size == 11u64
+    assert entry.meta.stored_at_ms == 1234u64
+    assert entry.meta.last_used_ms == 5678u64
+    assert entry.data == std.bytes.of_str("hello cache")
+    let empty = Vec.new<u8>()
+    let blob2 = cache.encode_entry(9u64, 9u64, empty)
+    let decoded2 = cache.decode_entry(blob2)
+    assert decoded2 is .Some(_)
+    let .Some(entry2) = decoded2 else { return }
+    assert entry2.meta.size == 0u64
+    assert entry2.data.len() == 0u64
+}
+
+test "entry codec: rejects short, bad-magic, truncated, and mismatched blobs" {
+    let empty = Vec.new<u8>()
+    assert cache.decode_entry(empty) is .None
+    let blob = cache.encode_entry(1u64, 2u64, b"payload")
+    assert cache.decode_entry(take_prefix(blob, 31u64)) is .None
+    assert cache.decode_entry(take_prefix(blob, 38u64)) is .None
+    let bad_magic = copy_with_byte(blob, 0u64, 88u8)
+    assert cache.decode_entry(bad_magic) is .None
+    let bad_len = copy_with_byte(blob, 31u64, 7u8)
+    assert cache.decode_entry(bad_len) is .None
+}
+
+test "ttl predicate: disabled, boundaries, and backwards clock" {
+    assert !cache.ttl_expired(999u64, 0u64, 0u64)
+    assert !cache.ttl_expired(99u64, 0u64, 100u64)
+    assert cache.ttl_expired(100u64, 0u64, 100u64)
+    assert cache.ttl_expired(150u64, 100u64, 50u64)
+    assert !cache.ttl_expired(149u64, 100u64, 50u64)
+    assert !cache.ttl_expired(0u64, 100u64, 50u64)
+}
+
+test "recency stamp is strictly monotonic" {
+    assert cache.next_stamp(0u64, 0u64) == 1u64
+    assert cache.next_stamp(5u64, 10u64) == 10u64
+    assert cache.next_stamp(10u64, 10u64) == 11u64
+    assert cache.next_stamp(10u64, 7u64) == 11u64
+    assert cache.next_stamp(std.u64.MAX, 0u64) == std.u64.MAX
+}
+
+test "lru eviction plan: fits, lru order, protected, ties, all" {
+    let a = item("a", 4u64, 10u64)
+    let b = item("b", 4u64, 20u64)
+    let c = item("c", 4u64, 30u64)
+    let fits = cache.lru_eviction_plan([a.clone(), b.clone(), c.clone()], "".clone(), 12u64)
+    assert fits.len() == 0u64
+    let one = cache.lru_eviction_plan([c.clone(), a.clone(), b.clone()], "".clone(), 10u64)
+    assert one.len() == 1u64 && one[0] == "a"
+    let two = cache.lru_eviction_plan([a.clone(), b.clone(), c.clone()], "".clone(), 4u64)
+    assert two.len() == 2u64 && two[0] == "a" && two[1] == "b"
+    let lru = cache.lru_eviction_plan([item("x", 4u64, 30u64), item("y", 4u64, 10u64), item("z", 4u64, 20u64)], "".clone(), 4u64)
+    assert lru.len() == 2u64 && lru[0] == "y" && lru[1] == "z"
+    let prot = cache.lru_eviction_plan([a.clone(), b.clone()], "a".clone(), 4u64)
+    assert prot.len() == 1u64 && prot[0] == "b"
+    let big_prot = cache.lru_eviction_plan([item("a", 5u64, 1u64), item("b", 1u64, 2u64)], "a".clone(), 4u64)
+    assert big_prot.len() == 1u64 && big_prot[0] == "b"
+    let tied = cache.lru_eviction_plan([item("b", 4u64, 5u64), item("a", 4u64, 5u64)], "".clone(), 4u64)
+    assert tied.len() == 1u64 && tied[0] == "a"
+    let none = cache.lru_eviction_plan(Vec.new<cache.LruItem>(), "".clone(), 0u64)
+    assert none.len() == 0u64
+}
+
+// ---------------------------------------------------------------- IO tests
+
+test "io: put/get round-trip, overwrite, remove, stats, missing" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-basic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 64u64, ttl_ms: 0u64 })?
+        assert cache.get(mut c, "missing") is .None
+        cache.put(mut c, "k1", b"hello")?
+        cache.put(mut c, "k2", b"world!")?
+        let s = cache.stats(c)
+        assert s.entries == 2u64 && s.bytes == 11u64 && s.budget_bytes == 64u64 && s.ttl_ms == 0u64
+        let got = cache.get(mut c, "k2")
+        let .Some(bytes) = got else { assert false; return }
+        assert bytes == std.bytes.of_str("world!")
+        cache.put(mut c, "k1", b"hi")?
+        let s2 = cache.stats(c)
+        assert s2.entries == 2u64 && s2.bytes == 8u64
+        let got2 = cache.get(mut c, "k1")
+        let .Some(bytes2) = got2 else { assert false; return }
+        assert bytes2 == std.bytes.of_str("hi")
+        assert cache.remove(mut c, "k1")
+        assert !cache.remove(mut c, "k1")
+        assert cache.get(mut c, "k1") is .None
+        let s3 = cache.stats(c)
+        assert s3.entries == 1u64 && s3.bytes == 6u64
+        assert cache.evict(mut c) == 0u64
+    }
+}
+
+test "io: budget eviction is LRU, and a get refreshes recency" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-lru")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 8u64, ttl_ms: 0u64 })?
+        cache.put(mut c, "a", filled(4u64, 65u8))?
+        cache.put(mut c, "b", filled(4u64, 66u8))?
+        assert cache.stats(c).entries == 2u64
+        // Touch `a` so `b` becomes the least recently used entry.
+        assert cache.get(mut c, "a") is .Some(_)
+        cache.put(mut c, "c", filled(4u64, 67u8))?
+        let s = cache.stats(c)
+        assert s.entries == 2u64 && s.bytes == 8u64
+        assert cache.get(mut c, "a") is .Some(_)
+        assert cache.get(mut c, "b") is .None
+        assert cache.get(mut c, "c") is .Some(_)
+        // Reopen with a smaller budget: rebuild evicts `a` (older) and keeps `c`.
+        let c2 = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 4u64, ttl_ms: 0u64 })?
+        assert cache.stats(c2).entries == 1u64
+        assert cache.get(mut c2, "c") is .Some(_)
+        assert cache.get(mut c2, "a") is .None
+    }
+}
+
+test "io: ttl expiry on get deletes the entry, and ttl=0 never expires" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-ttl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 64u64, ttl_ms: 100u64 })?
+        cache.put(mut c, "t", b"four")?
+        std.sys.Clock.Test.advance(std.time.millis(50))
+        assert cache.get(mut c, "t") is .Some(_)
+        std.sys.Clock.Test.advance(std.time.millis(49))
+        assert cache.get(mut c, "t") is .Some(_)
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert cache.get(mut c, "t") is .None
+        assert cache.stats(c).entries == 0u64
+        assert !std.sys.Fs.exists("${root}/${cache.entry_filename("t")}".clone())?
+        // An entry that expires across reopen is purged by open/rebuild.
+        cache.put(mut c, "t2", b"four")?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let c2 = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 64u64, ttl_ms: 100u64 })?
+        assert cache.stats(c2).entries == 0u64
+        assert cache.get(mut c2, "t2") is .None
+        // ttl_ms = 0 disables expiry.
+        let c3 = cache.open(cache.CacheOpts { root: "${td.path()}/forever".clone(), budget_bytes: 64u64, ttl_ms: 0u64 })?
+        cache.put(mut c3, "keep", b"data")?
+        std.sys.Clock.Test.advance(std.time.millis(1000000))
+        assert cache.get(mut c3, "keep") is .Some(_)
+    }
+}
+
+test "io: corrupt or missing entry is treated as missing and removed" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 64u64, ttl_ms: 0u64 })?
+        cache.put(mut c, "good", b"ok")?
+        cache.put(mut c, "victim", b"old")?
+        let victim_path = "${root}/${cache.entry_filename("victim")}".clone()
+        std.sys.Fs.write_atomic(victim_path.clone(), b"junk")?
+        assert cache.get(mut c, "victim") is .None
+        assert !std.sys.Fs.exists(victim_path.clone())?
+        assert cache.stats(c).entries == 1u64
+        assert cache.get(mut c, "good") is .Some(_)
+        // Truncated payload: header claims 7 bytes, only 3 follow.
+        cache.put(mut c, "trunc", b"payload")?
+        let trunc_path = "${root}/${cache.entry_filename("trunc")}".clone()
+        let full = cache.encode_entry(0u64, 0u64, b"payload")
+        std.sys.Fs.write_atomic(trunc_path.clone(), take_prefix(full, 35u64))?
+        assert cache.get(mut c, "trunc") is .None
+        assert !std.sys.Fs.exists(trunc_path)?
+        // File vanished from disk: get returns None and drops the index row.
+        cache.put(mut c, "gone", b"bye")?
+        let gone_path = "${root}/${cache.entry_filename("gone")}".clone()
+        std.sys.Fs.remove(gone_path)?
+        assert cache.get(mut c, "gone") is .None
+        assert cache.stats(c).entries == 1u64
+    }
+}
+
+test "io: failed put leaves the index and previous value unchanged" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-atomic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let moved = "${td.path()}/store-moved".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 64u64, ttl_ms: 0u64 })?
+        cache.put(mut c, "stay", b"keep")?
+        std.sys.Fs.rename(root.clone(), moved.clone())?
+        let failed = try { cache.put(mut c, "new", b"x")?; false } catch {
+            cache.CacheError.Io { op } => op == "write"
+            cache.CacheError.TooLarge { .. } => false
+            cache.CacheError.InvalidRoot => false
+        }
+        assert failed
+        assert cache.stats(c).entries == 1u64 && cache.stats(c).bytes == 4u64
+        std.sys.Fs.rename(moved.clone(), root.clone())?
+        assert cache.get(mut c, "new") is .None
+        assert cache.get(mut c, "stay") is .Some(_)
+    }
+}
+
+test "io: too-large put fails typed and writes nothing" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-too-large")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 4u64, ttl_ms: 0u64 })?
+        let failed = try { cache.put(mut c, "big", b"12345")?; false } catch {
+            cache.CacheError.TooLarge { size, budget } => size == 5u64 && budget == 4u64
+            cache.CacheError.Io { .. } => false
+            cache.CacheError.InvalidRoot => false
+        }
+        assert failed
+        assert cache.stats(c).entries == 0u64
+        assert cache.get(mut c, "big") is .None
+        let bad = try { cache.open(cache.CacheOpts { root: "".clone(), budget_bytes: 4u64, ttl_ms: 0u64 })?; false } catch {
+            cache.CacheError.InvalidRoot => true
+            cache.CacheError.Io { .. } => false
+            cache.CacheError.TooLarge { .. } => false
+        }
+        assert bad
+    }
+}
+
+test "io: rebuild_index recovers from index loss, corrupt files, and restart budget" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-rebuild")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 16u64, ttl_ms: 0u64 })?
+        cache.put(mut c, "r1", filled(4u64, 49u8))?
+        cache.put(mut c, "r2", filled(4u64, 50u8))?
+        cache.put(mut c, "r3", filled(4u64, 51u8))?
+        cache.put(mut c, "r4", filled(4u64, 52u8))?
+        assert cache.stats(c).entries == 4u64 && cache.stats(c).bytes == 16u64
+        // External damage: corrupt one entry, delete another, plant junk + unrelated file.
+        let r2_path = "${root}/${cache.entry_filename("r2")}".clone()
+        std.sys.Fs.write_atomic(r2_path.clone(), b"not an entry")?
+        std.sys.Fs.remove("${root}/${cache.entry_filename("r3")}".clone())?
+        let junk_name = "0000000000000000000000000000000000000000000000000000000000000000.bin".clone()
+        std.sys.Fs.write_atomic("${root}/${junk_name}".clone(), b"junk")?
+        std.sys.Fs.write_atomic("${root}/notes.txt".clone(), b"keep me")?
+        let n = cache.rebuild_index(mut c)?
+        assert n == 2u64
+        assert cache.stats(c).entries == 2u64 && cache.stats(c).bytes == 8u64
+        assert !std.sys.Fs.exists(r2_path.clone())?
+        assert !std.sys.Fs.exists("${root}/${junk_name}".clone())?
+        assert std.sys.Fs.exists("${root}/notes.txt".clone())?
+        assert cache.get(mut c, "r3") is .None
+        assert cache.get(mut c, "r4") is .Some(_)
+        // Restart with the same budget: index rebuilt from disk, budget holds.
+        let c2 = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 16u64, ttl_ms: 0u64 })?
+        assert cache.stats(c2).entries == 2u64 && cache.stats(c2).bytes == 8u64
+        assert cache.get(mut c2, "r4") is .Some(_)
+        // Restart with a smaller budget: rebuild evicts LRU (r1) and keeps r4.
+        let c3 = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 4u64, ttl_ms: 0u64 })?
+        assert cache.stats(c3).entries == 1u64 && cache.stats(c3).bytes == 4u64
+        assert cache.get(mut c3, "r4") is .Some(_)
+        assert cache.get(mut c3, "r1") is .None
+    }
+}
+
+test "io: odd keys round-trip and only hash-named files reach disk" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-keys")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 128u64, ttl_ms: 0u64 })?
+        cache.put(mut c, "../../etc/passwd", b"one")?
+        cache.put(mut c, "a/b c", b"two")?
+        cache.put(mut c, "café-键", b"three")?
+        assert cache.stats(c).entries == 3u64 && cache.stats(c).bytes == 11u64
+        let files = std.sys.Fs.list(root.clone())?
+        assert files.len() == 3u64
+        for i in 0..files.len() {
+            assert cache.is_entry_filename(files[i].name.clone())
+        }
+        let g1 = cache.get(mut c, "../../etc/passwd")
+        let g2 = cache.get(mut c, "a/b c")
+        let g3 = cache.get(mut c, "café-键")
+        assert g1 is .Some(_) && g2 is .Some(_) && g3 is .Some(_)
+        let .Some(b1) = g1 else { return }
+        let .Some(b2) = g2 else { return }
+        let .Some(b3) = g3 else { return }
+        assert b1 == std.bytes.of_str("one")
+        assert b2 == std.bytes.of_str("two")
+        assert b3 == std.bytes.of_str("three")
+    }
+}
+
+test "io: sequential puts keep bytes under budget and the newest entry survives" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("cache-budget")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/store".clone()
+        let c = cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: 16u64, ttl_ms: 0u64 })?
+        for i in 0..24u64 {
+            let size = ((seed + i * 5u64 + 3u64) % 11u64) + 1u64
+            cache.put(mut c, "k${i}", filled(size, 65u8))?
+            let s = cache.stats(c)
+            assert s.bytes <= 16u64
+            assert cache.get(mut c, "k${i}") is .Some(_)
+        }
+        assert cache.stats(c).bytes <= 16u64
+    }
+}
